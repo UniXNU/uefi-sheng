@@ -274,11 +274,16 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
 
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
+    // "Kernel" (0xa8000000+256 MiB) is a legacy Linux load reservation: uefi-sheng
+    // runs from UEFI FD at 0xa7100000+3 MiB (untouched above), while ABL's live
+    // /reserved-memory, /memreserve/, initrd (Inputs[0]), and FDT (Inputs[1]) have
+    // already been subtracted from Free[], so only proven-free pages become Conv.
     BOOLEAN Reclaim = AsciiStrCmp (D.Name, "NOMAP 811D0000") == 0 ||
       AsciiStrCmp (D.Name, "RSRV0 gap0") == 0 ||
       (D.Address == 0x81a40000 && AsciiStrCmp (D.Name, "XBL Ramdump") == 0) ||
       AsciiStrCmp (D.Name, "RSRV1") == 0 || AsciiStrCmp (D.Name, "PIL Reserved gap1") == 0 ||
       AsciiStrCmp (D.Name, "NOMAP FFE00000") == 0 ||
+      (D.Address == 0xa8000000 && AsciiStrCmp (D.Name, "Kernel") == 0) ||
       (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);
     // Existing free memory is also bounded by the live bank table. In particular,
     // the stale 0xe671d000 run must not include the inaccessible firmware gap.
