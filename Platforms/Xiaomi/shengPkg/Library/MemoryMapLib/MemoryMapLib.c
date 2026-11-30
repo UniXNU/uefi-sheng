@@ -62,8 +62,8 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   {"DRAM gap 0xE671D000", 0xE671D000, 0x190E3000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   // Second DRAM bank from the SMEM usable-RAM partition table read on the tablet (entries 5 and 6:
   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
-  // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
-  {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // clearing memory at 0x8BB300000 (8 GiB) / 0x8B9D00000 (12 GiB), so the top of the first entry (to 0x8C0000000) is not given to UEFI.
+  {"DRAM bank 1 low", 0x880000000, 0x39000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   // Full five-GiB extent reported by the hardware SMEM partition table.
   // First four GiB reached userland; the added last GiB needs hardware validation.
   {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
@@ -217,12 +217,13 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Root = FdtPathOffset (Fdt, "/");
   Memory = FdtPathOffset (Fdt, "/memory");
   Res = FdtPathOffset (Fdt, "/reserved-memory");
-  // These corrections are qualified against the 8 GiB sheng layout only.
+  // These corrections are qualified against 8/12/16 GiB sheng layouts (with Conv RAM capped at 0xa00000000).
   if (Root < 0 || Memory < 0 || Res < 0 ||
       !ShengTwoCells (Fdt, Root, "#address-cells") || !ShengTwoCells (Fdt, Root, "#size-cells") ||
       !ShengTwoCells (Fdt, Res, "#address-cells") || !ShengTwoCells (Fdt, Res, "#size-cells")) { return; }
   Value = FdtGetProp (Fdt, Memory, "ddr_size", &Length);
-  if (Value == NULL || Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) != 8 ||
+  UINT32 DdrSize = (Value != NULL && Length == 4) ? Fdt32ToCpu (ReadUnaligned32 (Value)) : 0;
+  if ((DdrSize != 8 && DdrSize != 12 && DdrSize != 16) ||
       !ShengEnabled (Fdt, Memory) || !ShengRanges (Fdt, Memory, Free, &FreeCount) ||
       FreeCount == 0 || !ShengInitrd (Fdt, &Inputs[0])) { return; }
   BOOLEAN HasHighBank = FALSE;
@@ -230,8 +231,8 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
     UINT64 Base = Free[I].Base;
     UINT64 End = Free[I].End;
     if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
-          (Base >= 0x880000000ULL && End <= 0xa00000000ULL))) { return; }
-    if (Base == 0x8c0000000ULL && End == 0xa00000000ULL) { HasHighBank = TRUE; }
+          (Base >= 0x880000000ULL && End <= 0xc00000000ULL))) { return; }
+    if (Base <= 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }
     for (UINTN J = 0; J < I; J++) {
       if (Base < Free[J].End && End > Free[J].Base) { return; }
     }
@@ -263,7 +264,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
     if (!((Inputs[I].Base >= 0x80000000ULL && Inputs[I].End <= 0x100000000ULL) ||
-          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xa00000000ULL))) { return; }
+          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xc00000000ULL))) { return; }
     Inputs[I].Base &= ~SHENG_PAGE_MASK;
     Inputs[I].End = (Inputs[I].End + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
     if (!ShengCut (Free, &FreeCount, Inputs[I])) { return; }
@@ -344,7 +345,8 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   }
   for (UINTN I = 0; I < FreeCount; I++) {
     UINT64 Base = (Free[I].Base + 0xfff) & ~0xfffULL;
-    UINT64 End = Free[I].End & ~0xfffULL;
+    UINT64 End = MIN (Free[I].End, 0xa00000000ULL) & ~0xfffULL;
+    if (Base >= End) { continue; }
     if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }
   }
   mPreparedCount = Count;

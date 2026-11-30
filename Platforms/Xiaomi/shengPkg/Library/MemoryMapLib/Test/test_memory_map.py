@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Host qualification of ShengPrepareMemoryMap() R1 ("Kernel" 0xA8000000+256 MiB reclaim)."""
+"""Host qualification of ShengPrepareMemoryMap() R1 ("Kernel" 0xA8000000+256 MiB reclaim) and 12 GiB layout."""
 from pathlib import Path
 import ctypes
+import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 
 MM_DIR = Path(__file__).resolve().parent.parent
 
 
-def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True):
-    """Build a valid v17 FDT matching sheng 8 GiB layout."""
+def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end,
+              mpss_disabled=True, ddr_size=8):
+    """Build a valid v17 FDT matching sheng 8/12/16 GiB layout."""
     strings = bytearray()
     str_off = {}
 
@@ -44,7 +47,7 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
 
     begin_node('memory')
     prop('device_type', b'memory\x00')
-    prop('ddr_size', struct.pack('>I', 8))
+    prop('ddr_size', struct.pack('>I', ddr_size))
     reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
     prop('reg', reg)
     end_node()
@@ -286,12 +289,28 @@ int run_prepare_at(uint64_t fdt_addr, const void *fdt_bytes, size_t fdt_len,
   munmap(buf, map_len);
   return used_prepared;
 }
+
+int run_fallback(EFI_MEMORY_REGION_DESCRIPTOR *out_desc, uint8_t *out_count) {
+  ShengPrepareMemoryMap(NULL);
+  EFI_MEMORY_REGION_DESCRIPTOR *descs = NULL;
+  uint8_t cnt = 0;
+  GetMemoryMap(&descs, &cnt);
+  *out_count = cnt;
+  memcpy(out_desc, descs, cnt * sizeof(*out_desc));
+  return (mPreparedCount != 0) ? 1 : 0;
+}
 ''')
-    lib = work / 'mm.dylib'
-    subprocess.run([
-        'clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all',
-        '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
-    ], check=True)
+    cc = shutil.which('clang') or shutil.which('gcc')
+    assert cc is not None, 'Neither clang nor gcc found in PATH'
+    ext = '.dylib' if sys.platform == 'darwin' else '.so'
+    lib = work / f'mm{ext}'
+    cmd = [
+        cc, '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+        '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib),
+    ]
+    if Path(cc).name.startswith('gcc') and sys.platform != 'darwin':
+        cmd.append('-lubsan')
+    subprocess.run(cmd, check=True)
     return ctypes.CDLL(str(lib))
 
 
@@ -300,6 +319,14 @@ def run_case(lib, fdt_addr, fdt_blob):
     cnt = ctypes.c_uint8(0)
     rc = lib.run_prepare_at(ctypes.c_uint64(fdt_addr), fdt_blob, len(fdt_blob), out, ctypes.byref(cnt))
     assert rc == 1, f'ShengPrepareMemoryMap fell back to static map (rc={rc})'
+    return [out[i] for i in range(cnt.value)]
+
+
+def run_fallback(lib):
+    out = (Descriptor * 128)()
+    cnt = ctypes.c_uint8(0)
+    rc = lib.run_fallback(out, ctypes.byref(cnt))
+    assert rc == 0, f'Expected static fallback when FDT is NULL (rc={rc})'
     return [out[i] for i in range(cnt.value)]
 
 
@@ -360,8 +387,44 @@ def main():
             hits = [d for d in descs2 if d.Address <= guard_base and d.Address + d.Length >= guard_base + guard_len]
             assert len(hits) == 1 and hits[0].MemoryType == RESERV and hits[0].ResourceType == MEM_RES, hits
 
+        # Case 3: Static fallback caps "DRAM bank 1 low" at 0x880000000 + 0x39000000 (below 0x8B9D00000 abort)
+        fallback = run_fallback(lib)
+        bank1_low = [d for d in fallback if d.Name.decode() == 'DRAM bank 1 low']
+        assert len(bank1_low) == 1
+        assert bank1_low[0].Address == 0x880000000 and bank1_low[0].Length == 0x39000000
+        assert not any(
+            d.Address <= 0x8B9D00000 < d.Address + d.Length and d.MemoryType == CONV
+            for d in fallback
+        ), 'Static fallback Conv RAM must not cover 0x8B9D00000'
+
+        # Case 4: 12 GiB ABL layout (ddr_size=12, bank 1 low stops at 0x8B9D00000, bank 1 high extends to 0xB00000000)
+        mem_12g = [(0x80000000, 0x80000000), (0x880000000, 0x39D00000), (0x8C0000000, 0x240000000)]
+        fdt_12g = build_fdt(mem_12g, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=12)
+        descs_12g = run_case(lib, fdt_addr, fdt_12g)
+        assert len(descs_12g) < 128, f'Descriptor overflow risk: {len(descs_12g)}'
+        ram_12g = sorted([d for d in descs_12g if d.Address >= 0x80000000], key=lambda d: d.Address)
+        for i in range(len(ram_12g)):
+            assert ram_12g[i].Address % 0x1000 == 0 and ram_12g[i].Length % 0x1000 == 0
+            if i > 0:
+                prev_end = ram_12g[i - 1].Address + ram_12g[i - 1].Length
+                assert prev_end <= ram_12g[i].Address, (
+                    f'12G Overlap: {ram_12g[i-1].Name} {hex(ram_12g[i-1].Address)}..{hex(prev_end)} vs '
+                    f'{ram_12g[i].Name} {hex(ram_12g[i].Address)}')
+        assert not any(
+            d.Address <= 0x8B9D00000 < d.Address + d.Length and d.MemoryType == CONV
+            for d in ram_12g
+        ), '12 GiB map Conv RAM must not cover 0x8B9D00000'
+        assert all(
+            d.Address + d.Length <= 0xA00000000
+            for d in ram_12g if d.MemoryType == CONV
+        ), '12 GiB Conv RAM must remain capped at 0xA00000000'
+        high_conv_12g = [d for d in ram_12g if d.Address >= 0x880000000 and d.MemoryType == CONV]
+        assert any(d.Address == 0x880000000 and d.Length == 0x39000000 for d in high_conv_12g), high_conv_12g
+        assert any(d.Address == 0x8B9000000 and d.Length == 0x00D00000 for d in high_conv_12g), high_conv_12g
+
         print(f'PASS: ShengPrepareMemoryMap R1 ("Kernel" 0xA8000000+256 MiB): count={len(descs1)}/128, '
-              f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved')
+              f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved; '
+              f'12 GiB count={len(descs_12g)}/128 (0x8B9D00000 excluded, capped <= 0xA00000000)')
 
 
 if __name__ == '__main__':
