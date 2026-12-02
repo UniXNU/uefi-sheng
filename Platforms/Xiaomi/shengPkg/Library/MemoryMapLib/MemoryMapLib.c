@@ -306,6 +306,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
       // ABL-free static carveouts: intersected with Free[] below, so active
       // /reserved-memory subranges (e.g. dump_display_region@a4a80000) stay Reserv.
       (D.Address == 0xa3080000 && AsciiStrCmp (D.Name, "Display Demura gap0") == 0) ||
+      (D.Address == 0xa6100000 && AsciiStrCmp (D.Name, "DBI Dump") == 0) ||
       (MpssDisabled && D.Address == 0xccd00000 && AsciiStrCmp (D.Name, "rmtfs-region@ccd00000") == 0) ||
 #endif
       (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);

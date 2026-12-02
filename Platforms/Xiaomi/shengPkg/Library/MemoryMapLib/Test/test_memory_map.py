@@ -385,6 +385,8 @@ def main():
         ], demura_slices
         rmtfs_on = [d for d in descs3 if d.Address == 0xCCD00000]
         assert len(rmtfs_on) == 1 and rmtfs_on[0].Length == 0x00280000 and rmtfs_on[0].MemoryType == CONV, rmtfs_on
+        dbi_on = [d for d in descs1 if d.Address <= 0xA6100000 and d.Address + d.Length >= 0xA7000000 and d.MemoryType == CONV]
+        assert len(dbi_on) == 1, dbi_on
 
         # Case 4: When MPSS is NOT disabled, rmtfs MUST stay Reserv
         fdt4 = build_fdt(mem, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=False)
@@ -400,6 +402,8 @@ def main():
             rmtfs_rb = [d for d in descs_rb if d.Address == 0xCCD00000]
             assert len(demura_rb) == 1 and demura_rb[0].Length == 0x02500000 and demura_rb[0].MemoryType == RESERV, demura_rb
             assert len(rmtfs_rb) == 1 and rmtfs_rb[0].Length == 0x00280000 and rmtfs_rb[0].MemoryType == RESERV, rmtfs_rb
+            dbi_rb = [d for d in descs_rb if d.Address == 0xA6100000 and d.Length == 0x00F00000 and d.ResourceType == 0]
+            assert len(dbi_rb) == 0 or dbi_rb[0].HobOption != ADD_MEM, dbi_rb
 
         # Case 6: NULL-FDT static fallback caps DRAM bank 1 low at 0x880000000 + 0x39000000
         out_fb = (Descriptor * 128)()
