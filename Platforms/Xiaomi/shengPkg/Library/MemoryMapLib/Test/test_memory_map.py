@@ -9,7 +9,7 @@ import tempfile
 MM_DIR = Path(__file__).resolve().parent.parent
 
 
-def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True):
+def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True, ddr_size=8):
     """Build a valid v17 FDT matching sheng 8 GiB layout."""
     strings = bytearray()
     str_off = {}
@@ -44,7 +44,7 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
 
     begin_node('memory')
     prop('device_type', b'memory\x00')
-    prop('ddr_size', struct.pack('>I', 8))
+    prop('ddr_size', struct.pack('>I', ddr_size))
     reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
     prop('reg', reg)
     end_node()
@@ -102,7 +102,7 @@ SYS_MEM, MEM_RES, MMAP_IO = 0, 1, 2
 RESERV, BS_DATA, RT_DATA, CONV, MMIO = 0, 4, 6, 7, 11
 
 
-def compile_host(work: Path):
+def compile_host(work: Path, extra_cflags=()):
     inc = work / 'Library'
     inc.mkdir(parents=True)
     (inc / 'MemoryMapLib.h').write_text(r'''
@@ -286,11 +286,21 @@ int run_prepare_at(uint64_t fdt_addr, const void *fdt_bytes, size_t fdt_len,
   munmap(buf, map_len);
   return used_prepared;
 }
+
+int run_fallback(EFI_MEMORY_REGION_DESCRIPTOR *out_desc, uint8_t *out_count) {
+  ShengPrepareMemoryMap(NULL);
+  EFI_MEMORY_REGION_DESCRIPTOR *descs = NULL;
+  uint8_t cnt = 0;
+  GetMemoryMap(&descs, &cnt);
+  *out_count = cnt;
+  memcpy(out_desc, descs, cnt * sizeof(*out_desc));
+  return (mPreparedCount != 0) ? 1 : 0;
+}
 ''')
     lib = work / 'mm.dylib'
     subprocess.run([
         'clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all',
-        '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
+        *extra_cflags, '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
     ], check=True)
     return ctypes.CDLL(str(lib))
 
@@ -359,6 +369,71 @@ def main():
         for guard_base, guard_len in ((0xB0000000, 0x01000000), (0xB4000000, 0x00800000)):
             hits = [d for d in descs2 if d.Address <= guard_base and d.Address + d.Length >= guard_base + guard_len]
             assert len(hits) == 1 and hits[0].MemoryType == RESERV and hits[0].ResourceType == MEM_RES, hits
+
+        # Case 3: Display Demura gap0 (37 MiB minus 4 KiB dump_display_region@a4a80000) and rmtfs (2.5 MiB when MPSS disabled)
+        demura_res = base_reserved + [('dump_display_region@a4a80000', [(0xA4A80000, 0x800)], 'okay')]
+        fdt3 = build_fdt(mem, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True)
+        descs3 = run_case(lib, fdt_addr, fdt3)
+        assert len(descs3) < 128, f'Descriptor overflow risk: {len(descs3)}'
+        demura_slices = sorted(
+            [(d.Address, d.Address + d.Length, d.MemoryType) for d in descs3
+             if d.Address < 0xA5580000 and d.Address + d.Length > 0xA3080000])
+        assert demura_slices == [
+            (0xA3080000, 0xA4A80000, CONV),
+            (0xA4A80000, 0xA4A81000, RESERV),
+            (0xA4A81000, 0xA5580000, CONV),
+        ], demura_slices
+        rmtfs_on = [d for d in descs3 if d.Address == 0xCCD00000]
+        assert len(rmtfs_on) == 1 and rmtfs_on[0].Length == 0x00280000 and rmtfs_on[0].MemoryType == CONV, rmtfs_on
+
+        # Case 4: When MPSS is NOT disabled, rmtfs MUST stay Reserv
+        fdt4 = build_fdt(mem, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=False)
+        descs4 = run_case(lib, fdt_addr, fdt4)
+        rmtfs_off = [d for d in descs4 if d.Address == 0xCCD00000]
+        assert len(rmtfs_off) == 1 and rmtfs_off[0].Length == 0x00280000 and rmtfs_off[0].MemoryType == RESERV, rmtfs_off
+
+        # Case 5: SHENG_RECLAIM_ABL_FREE=0 rollback switch keeps both Demura and rmtfs Reserv
+        with tempfile.TemporaryDirectory() as td_rb:
+            lib_rb = compile_host(Path(td_rb), extra_cflags=('-DSHENG_RECLAIM_ABL_FREE=0',))
+            descs_rb = run_case(lib_rb, fdt_addr, fdt3)
+            demura_rb = [d for d in descs_rb if d.Address == 0xA3080000]
+            rmtfs_rb = [d for d in descs_rb if d.Address == 0xCCD00000]
+            assert len(demura_rb) == 1 and demura_rb[0].Length == 0x02500000 and demura_rb[0].MemoryType == RESERV, demura_rb
+            assert len(rmtfs_rb) == 1 and rmtfs_rb[0].Length == 0x00280000 and rmtfs_rb[0].MemoryType == RESERV, rmtfs_rb
+
+        # Case 6: NULL-FDT static fallback caps DRAM bank 1 low at 0x880000000 + 0x39000000
+        out_fb = (Descriptor * 128)()
+        cnt_fb = ctypes.c_uint8(0)
+        assert lib.run_fallback(out_fb, ctypes.byref(cnt_fb)) == 0
+        fb = [out_fb[i] for i in range(cnt_fb.value)]
+        b1l = [d for d in fb if d.Name.decode() == 'DRAM bank 1 low']
+        assert len(b1l) == 1 and b1l[0].Address == 0x880000000 and b1l[0].Length == 0x39000000
+
+        # Case 7: 12 GiB dynamic layout + high-bank /reserved-memory carveout stays Reserv
+        mem_12g = [(0x80000000, 0x80000000), (0x880000000, 0x39D00000), (0x8C0000000, 0x240000000)]
+        high_carve_res = demura_res + [('high_carve@900000000', [(0x900000000, 0x01000000)], 'okay')]
+        fdt_12g = build_fdt(mem_12g, high_carve_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=12)
+        fdt_12g_end = (fdt_addr + len(fdt_12g) + 0xFFF) & ~0xFFF
+        descs_12g = run_case(lib, fdt_addr, fdt_12g)
+        assert len(descs_12g) < 128, len(descs_12g)
+        high_12g = sorted([(d.Address, d.Address + d.Length) for d in descs_12g if d.Address >= 0x880000000 and d.MemoryType == CONV])
+        assert high_12g == [(0x880000000, 0x8B9D00000), (0x8C0000000, fdt_addr), (fdt_12g_end, 0x900000000), (0x901000000, 0xB00000000)], high_12g
+        # High-bank /reserved-memory carveout must NOT overlap any Conv descriptor (left unmapped/excluded)
+        hc_overlap = [d for d in descs_12g if d.Address < 0x901000000 and d.Address + d.Length > 0x900000000]
+        assert all(d.MemoryType == RESERV for d in hc_overlap), hc_overlap
+        fdt_12g_res = [d for d in descs_12g if d.Address == fdt_addr and d.Address + d.Length == fdt_12g_end and d.MemoryType == RESERV]
+        assert len(fdt_12g_res) == 1, fdt_12g_res
+
+        # Case 8: 16 GiB dynamic layout (both high-bank FDT split and realistic low-bank ABL FDT)
+        mem_16g = [(0x80000000, 0x80000000), (0x880000000, 0x39D00000), (0x8C0000000, 0x340000000)]
+        fdt_16g = build_fdt(mem_16g, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=16)
+        fdt_16g_end = (fdt_addr + len(fdt_16g) + 0xFFF) & ~0xFFF
+        descs_16g = run_case(lib, fdt_addr, fdt_16g)
+        assert len(descs_16g) < 128, len(descs_16g)
+        high_16g = sorted([(d.Address, d.Address + d.Length) for d in descs_16g if d.Address >= 0x880000000 and d.MemoryType == CONV])
+        assert high_16g == [(0x880000000, 0x8B9D00000), (0x8C0000000, fdt_addr), (fdt_16g_end, 0xC00000000)], high_16g
+        fdt_16g_res = [d for d in descs_16g if d.Address == fdt_addr and d.Address + d.Length == fdt_16g_end and d.MemoryType == RESERV]
+        assert len(fdt_16g_res) == 1, fdt_16g_res
 
         print(f'PASS: ShengPrepareMemoryMap R1 ("Kernel" 0xA8000000+256 MiB): count={len(descs1)}/128, '
               f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved')
