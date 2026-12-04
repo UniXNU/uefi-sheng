@@ -62,8 +62,8 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   {"DRAM gap 0xE671D000", 0xE671D000, 0x190E3000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   // Second DRAM bank from the SMEM usable-RAM partition table read on the tablet (entries 5 and 6:
   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
-  // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
-  {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // clearing memory at 0x8BB300000 (8 GiB) / 0x8B9D00000 (12 GiB), so the NULL-FDT static fallback caps below both.
+  {"DRAM bank 1 low", 0x880000000, 0x39000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   // Full five-GiB extent reported by the hardware SMEM partition table.
   // First four GiB reached userland; the added last GiB needs hardware validation.
   {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
@@ -96,6 +96,9 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
 
 #define SHENG_RANGE_LIMIT MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT
 #define SHENG_PAGE_MASK 0xfffULL
+#ifndef SHENG_RECLAIM_ABL_FREE
+#define SHENG_RECLAIM_ABL_FREE 1
+#endif
 
 typedef struct { UINT64 Base; UINT64 End; } SHENG_RAM_RANGE;
 STATIC EFI_MEMORY_REGION_DESCRIPTOR mPrepared[SHENG_RANGE_LIMIT];
@@ -167,6 +170,18 @@ ShengAppend (EFI_MEMORY_REGION_DESCRIPTOR Descriptor, UINT64 Base, UINT64 End, U
 {
   if (End <= Base) { return TRUE; }
   if ((Base | End) & SHENG_PAGE_MASK) { return FALSE; }
+  if (*Count > 0) {
+    EFI_MEMORY_REGION_DESCRIPTOR *Prev = &mPrepared[*Count - 1];
+    if (Prev->Address + Prev->Length == Base &&
+        Prev->MemoryType == Conv && Descriptor.MemoryType == Conv &&
+        Prev->ResourceType == Descriptor.ResourceType &&
+        Prev->ResourceAttribute == Descriptor.ResourceAttribute &&
+        Prev->HobOption == Descriptor.HobOption &&
+        Prev->ArmAttributes == Descriptor.ArmAttributes) {
+      Prev->Length += End - Base;
+      return TRUE;
+    }
+  }
   if (*Count >= SHENG_RANGE_LIMIT - 1) { return FALSE; }
   Descriptor.Address = Base;
   Descriptor.Length = End - Base;
@@ -217,26 +232,24 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Root = FdtPathOffset (Fdt, "/");
   Memory = FdtPathOffset (Fdt, "/memory");
   Res = FdtPathOffset (Fdt, "/reserved-memory");
-  // These corrections are qualified against the 8 GiB sheng layout only.
+  // Dynamically derive DRAM banks from ABL FDT /memory/reg (supports 8/12/16+ GiB within SM8550 36-bit PA).
   if (Root < 0 || Memory < 0 || Res < 0 ||
       !ShengTwoCells (Fdt, Root, "#address-cells") || !ShengTwoCells (Fdt, Root, "#size-cells") ||
       !ShengTwoCells (Fdt, Res, "#address-cells") || !ShengTwoCells (Fdt, Res, "#size-cells")) { return; }
-  Value = FdtGetProp (Fdt, Memory, "ddr_size", &Length);
-  if (Value == NULL || Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) != 8 ||
-      !ShengEnabled (Fdt, Memory) || !ShengRanges (Fdt, Memory, Free, &FreeCount) ||
+  if (!ShengEnabled (Fdt, Memory) || !ShengRanges (Fdt, Memory, Free, &FreeCount) ||
       FreeCount == 0 || !ShengInitrd (Fdt, &Inputs[0])) { return; }
-  BOOLEAN HasHighBank = FALSE;
+  UINT64 HighBankBytes = 0;
   for (UINTN I = 0; I < FreeCount; I++) {
     UINT64 Base = Free[I].Base;
     UINT64 End = Free[I].End;
     if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
-          (Base >= 0x880000000ULL && End <= 0xa00000000ULL))) { return; }
-    if (Base == 0x8c0000000ULL && End == 0xa00000000ULL) { HasHighBank = TRUE; }
+          (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return; }
+    if (Base >= 0x880000000ULL) { HighBankBytes += End - Base; }
     for (UINTN J = 0; J < I; J++) {
       if (Base < Free[J].End && End > Free[J].Base) { return; }
     }
   }
-  if (!HasHighBank) { return; }
+  if (HighBankBytes < 0x40000000ULL) { return; }
   for (INT32 Node = FdtFirstSubnode (Fdt, Res); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
     if (ShengEnabled (Fdt, Node) && !ShengRanges (Fdt, Node, Reserved, &ReservedCount)) { return; }
   }
@@ -263,7 +276,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
     if (!((Inputs[I].Base >= 0x80000000ULL && Inputs[I].End <= 0x100000000ULL) ||
-          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xa00000000ULL))) { return; }
+          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0x1000000000ULL))) { return; }
     Inputs[I].Base &= ~SHENG_PAGE_MASK;
     Inputs[I].End = (Inputs[I].End + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
     if (!ShengCut (Free, &FreeCount, Inputs[I])) { return; }
@@ -274,6 +287,11 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
 
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
+    // High-bank DRAM (>= 0x880000000) is derived dynamically from live FDT Free[] below;
+    // gMemoryDescriptor[] high-bank entries exist solely as the NULL-FDT static fallback.
+    if (D.Address >= 0x880000000ULL && D.MemoryType == Conv && D.ResourceType == SYS_MEM) {
+      continue;
+    }
     // "Kernel" (0xa8000000+256 MiB) is a legacy Linux load reservation: uefi-sheng
     // runs from UEFI FD at 0xa7100000+3 MiB (untouched above), while ABL's live
     // /reserved-memory, /memreserve/, initrd (Inputs[0]), and FDT (Inputs[1]) have
@@ -284,6 +302,13 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
       AsciiStrCmp (D.Name, "RSRV1") == 0 || AsciiStrCmp (D.Name, "PIL Reserved gap1") == 0 ||
       AsciiStrCmp (D.Name, "NOMAP FFE00000") == 0 ||
       (D.Address == 0xa8000000 && AsciiStrCmp (D.Name, "Kernel") == 0) ||
+#if SHENG_RECLAIM_ABL_FREE
+      // ABL-free static carveouts: intersected with Free[] below, so active
+      // /reserved-memory subranges (e.g. dump_display_region@a4a80000) stay Reserv.
+      (D.Address == 0xa3080000 && AsciiStrCmp (D.Name, "Display Demura gap0") == 0) ||
+      (D.Address == 0xa6100000 && AsciiStrCmp (D.Name, "DBI Dump") == 0) ||
+      (MpssDisabled && D.Address == 0xccd00000 && AsciiStrCmp (D.Name, "rmtfs-region@ccd00000") == 0) ||
+#endif
       (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);
     // Existing free memory is also bounded by the live bank table. In particular,
     // the stale 0xe671d000 run must not include the inaccessible firmware gap.
