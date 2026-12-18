@@ -7,6 +7,37 @@
 #include <Library/FdtLib.h>
 #include "ShengMemoryMap.h"
 
+#if defined(SHENG_12GB_MEMORY_MAP) && defined(SHENG_16GB_MEMORY_MAP)
+#error "Select only one of SHENG_12GB_MEMORY_MAP or SHENG_16GB_MEMORY_MAP"
+#endif
+
+// Per-SKU static fallback extents and hardware SEA hole ceilings matching SharkyWoA/UEFI-sheng:
+//   8 GiB:  bank 1 low ends at 0x8BB300000, bank 1 high 5 GiB (0x8C0000000..0xA00000000), 0xE7CB0000 Conv
+//   12 GiB: bank 1 low ends at 0x8B9D00000, bank 1 high 9 GiB (0x8C0000000..0xB00000000), 0xE7CB0000 Reserv
+//   16 GiB: bank 1 low ends at 0x8B8700000, bank 1 high 13 GiB (0x8C0000000..0xC00000000), 0xE7CB0000 Reserv
+#if defined(SHENG_16GB_MEMORY_MAP)
+#define SHENG_BANK1_LOW_SIZE     0x38700000ULL
+#define SHENG_BANK1_LOW_END      0x8B8700000ULL
+#define SHENG_BANK1_HIGH_SIZE    0x340000000ULL
+#define SHENG_RESERVE_E7CB_GAP   1
+#elif defined(SHENG_12GB_MEMORY_MAP)
+#define SHENG_BANK1_LOW_SIZE     0x39D00000ULL
+#define SHENG_BANK1_LOW_END      0x8B9D00000ULL
+#define SHENG_BANK1_HIGH_SIZE    0x240000000ULL
+#define SHENG_RESERVE_E7CB_GAP   1
+#else
+#define SHENG_BANK1_LOW_SIZE     0x3B300000ULL
+#define SHENG_BANK1_LOW_END      0x8BB300000ULL
+#define SHENG_BANK1_HIGH_SIZE    0x140000000ULL
+#define SHENG_RESERVE_E7CB_GAP   0
+#endif
+
+#if SHENG_RESERVE_E7CB_GAP
+#define SHENG_E7CB_DESC  HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN
+#else
+#define SHENG_E7CB_DESC  AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN
+#endif
+
 STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   {"hyp-region@80000000", 0x80000000, 0x00A00000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"cpusys-vm-region@80a00000", 0x80A00000, 0x00400000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
@@ -58,15 +89,12 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   // DRAM between the carveouts above and the Linux reserved-memory table (reservations.json), inside
   // 0x80000000..0x100000000, which the SMEM RAM partition table lists as SDRAM. UEFI accepted these on hardware.
   {"DRAM gap 0xC7CC0000", 0xC7CC0000, 0x05040000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  {"DRAM gap 0xCCF80000", 0xCCF80000, 0x0B080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  {"DRAM gap 0xE671D000", 0xE671D000, 0x190E3000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // Second DRAM bank from the SMEM usable-RAM partition table read on the tablet (entries 5 and 6:
-  // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
-  // clearing memory at 0x8BB300000 (8 GiB) / 0x8B9D00000 (12 GiB), so the NULL-FDT static fallback caps below both.
-  {"DRAM bank 1 low", 0x880000000, 0x39000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // Full five-GiB extent reported by the hardware SMEM partition table.
-  // First four GiB reached userland; the added last GiB needs hardware validation.
-  {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  {"DRAM gap 0xCCF80000", 0xCCF80000, 0x07D80000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  {"DRAM gap 0xE7CB0000", 0xE7CB0000, 0x0BB50000, SHENG_E7CB_DESC},
+  {"HyperOS3 VM Reserved 0xF3800000", 0xF3800000, 0x0C000000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+  // Second DRAM bank extents match the selected 8/12/16 GiB target (SHENG_RAM_GB).
+  {"DRAM bank 1 low", 0x880000000, SHENG_BANK1_LOW_SIZE, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  {"DRAM bank 1 high", 0x8C0000000, SHENG_BANK1_HIGH_SIZE, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"IPC_ROUTER_TOP", 0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
@@ -270,8 +298,17 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   for (UINTN I = 0; I < ReservedCount; I++) {
     if (!ShengCut (Free, &FreeCount, Reserved[I])) { return; }
   }
-  // Keep the ADSP's fixed DMA buffer and both ABL handoff inputs out of DXE allocations.
-  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000, 0xd0010000}) ||
+  // Keep the ADSP fixed DMA buffer, hardware-locked carveouts (0xD4D00000..0xD8000000,
+  // HyperOS 3 Gunyah VM 0xF3800000..0xFF800000, 12/16 GiB 0xE7CB0000..0xF3800000),
+  // the per-SKU bank-1-low SEA ceiling (0x8BB3/0x8B9D/0x8B87..0x8C0000000), and both
+  // ABL handoff inputs strictly out of DXE/OS allocations.
+  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
+#if SHENG_RESERVE_E7CB_GAP
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xe7cb0000ULL, 0xf3800000ULL}) ||
+#endif
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){SHENG_BANK1_LOW_END, 0x8c0000000ULL}) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
