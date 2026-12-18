@@ -35,6 +35,9 @@
 !ifndef SHENG_BOOT_GUARD
   DEFINE SHENG_BOOT_GUARD         = 0
 !endif
+!ifndef SHENG_RAM_GB
+  DEFINE SHENG_RAM_GB             = 8
+!endif
 
   #
   # 0 = SM8550-AB
@@ -134,3 +137,14 @@
 [LibraryClasses]
   UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
+
+[BuildOptions]
+!if $(SHENG_RAM_GB) == 16
+  *_*_AARCH64_CC_FLAGS = -DSHENG_16GB_MEMORY_MAP=1
+!elseif $(SHENG_RAM_GB) == 12
+  *_*_AARCH64_CC_FLAGS = -DSHENG_12GB_MEMORY_MAP=1
+!elseif $(SHENG_RAM_GB) == 8
+  *_*_AARCH64_CC_FLAGS = -DSHENG_8GB_MEMORY_MAP=1
+!else
+  !error SHENG_RAM_GB must be 8, 12, or 16
+!endif

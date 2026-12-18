@@ -405,42 +405,74 @@ def main():
             dbi_rb = [d for d in descs_rb if d.Address == 0xA6100000 and d.Length == 0x00F00000 and d.ResourceType == 0]
             assert len(dbi_rb) == 0 or dbi_rb[0].HobOption != ADD_MEM, dbi_rb
 
-        # Case 6: NULL-FDT static fallback caps DRAM bank 1 low at 0x880000000 + 0x39000000
-        out_fb = (Descriptor * 128)()
-        cnt_fb = ctypes.c_uint8(0)
-        assert lib.run_fallback(out_fb, ctypes.byref(cnt_fb)) == 0
-        fb = [out_fb[i] for i in range(cnt_fb.value)]
-        b1l = [d for d in fb if d.Name.decode() == 'DRAM bank 1 low']
-        assert len(b1l) == 1 and b1l[0].Address == 0x880000000 and b1l[0].Length == 0x39000000
+        # Case 6: Per-SKU static fallback & FDT safety cuts (8 GiB, 12 GiB, 16 GiB)
+        for sku_label, cflags, exp_low_len, exp_high_len, exp_e7cb_type in [
+            ('8gb', ('-DSHENG_8GB_MEMORY_MAP=1',), 0x3B300000, 0x140000000, CONV),
+            ('12gb', ('-DSHENG_12GB_MEMORY_MAP=1',), 0x39D00000, 0x240000000, RESERV),
+            ('16gb', ('-DSHENG_16GB_MEMORY_MAP=1',), 0x38700000, 0x340000000, RESERV),
+        ]:
+            with tempfile.TemporaryDirectory() as td_sku:
+                lib_sku = compile_host(Path(td_sku), extra_cflags=cflags)
+                out_fb = (Descriptor * 128)()
+                cnt_fb = ctypes.c_uint8(0)
+                assert lib_sku.run_fallback(out_fb, ctypes.byref(cnt_fb)) == 0
+                fb = [out_fb[i] for i in range(cnt_fb.value)]
+                b1l = [d for d in fb if d.Name.decode() == 'DRAM bank 1 low']
+                b1h = [d for d in fb if d.Name.decode() == 'DRAM bank 1 high']
+                e7cb = [d for d in fb if d.Name.decode() == 'DRAM gap 0xE7CB0000']
+                hos3 = [d for d in fb if d.Name.decode() == 'HyperOS3 VM Reserved 0xF3800000']
+                assert len(b1l) == 1 and b1l[0].Address == 0x880000000 and b1l[0].Length == exp_low_len, (sku_label, b1l)
+                assert len(b1h) == 1 and b1h[0].Address == 0x8C0000000 and b1h[0].Length == exp_high_len, (sku_label, b1h)
+                assert len(e7cb) == 1 and e7cb[0].MemoryType == exp_e7cb_type, (sku_label, e7cb)
+                assert len(hos3) == 1 and hos3[0].Address == 0xF3800000 and hos3[0].Length == 0x0C000000 and hos3[0].MemoryType == RESERV, (sku_label, hos3)
+
+                # Even if an ABL FDT over-reports bank 1 low to 0x8C0000000, the SKU ceiling clamps it safely.
+                mem_over = [(0x80000000, 0x80000000), (0x880000000, 0x40000000), (0x8C0000000, exp_high_len)]
+                fdt_over = build_fdt(mem_over, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=int(sku_label[:-2]))
+                descs_over = run_case(lib_sku, fdt_addr, fdt_over)
+                assert len(descs_over) < 128, (sku_label, len(descs_over))
+                b1l_end = 0x880000000 + exp_low_len
+                bad_b1l = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address + d.Length > b1l_end]
+                assert not bad_b1l, (sku_label, bad_b1l)
+                bad_hos3 = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0xFF800000 and d.Address + d.Length > 0xF3800000]
+                assert not bad_hos3, (sku_label, bad_hos3)
+                bad_d4d = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0xD8000000 and d.Address + d.Length > 0xD4D00000]
+                assert not bad_d4d, (sku_label, bad_d4d)
+                if exp_e7cb_type == RESERV:
+                    bad_e7cb = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0xF3800000 and d.Address + d.Length > 0xE7CB0000]
+                    assert not bad_e7cb, (sku_label, bad_e7cb)
 
         # Case 7: 12 GiB dynamic layout + high-bank /reserved-memory carveout stays Reserv
-        mem_12g = [(0x80000000, 0x80000000), (0x880000000, 0x39D00000), (0x8C0000000, 0x240000000)]
-        high_carve_res = demura_res + [('high_carve@900000000', [(0x900000000, 0x01000000)], 'okay')]
-        fdt_12g = build_fdt(mem_12g, high_carve_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=12)
-        fdt_12g_end = (fdt_addr + len(fdt_12g) + 0xFFF) & ~0xFFF
-        descs_12g = run_case(lib, fdt_addr, fdt_12g)
-        assert len(descs_12g) < 128, len(descs_12g)
-        high_12g = sorted([(d.Address, d.Address + d.Length) for d in descs_12g if d.Address >= 0x880000000 and d.MemoryType == CONV])
-        assert high_12g == [(0x880000000, 0x8B9D00000), (0x8C0000000, fdt_addr), (fdt_12g_end, 0x900000000), (0x901000000, 0xB00000000)], high_12g
-        # High-bank /reserved-memory carveout must NOT overlap any Conv descriptor (left unmapped/excluded)
-        hc_overlap = [d for d in descs_12g if d.Address < 0x901000000 and d.Address + d.Length > 0x900000000]
-        assert all(d.MemoryType == RESERV for d in hc_overlap), hc_overlap
-        fdt_12g_res = [d for d in descs_12g if d.Address == fdt_addr and d.Address + d.Length == fdt_12g_end and d.MemoryType == RESERV]
-        assert len(fdt_12g_res) == 1, fdt_12g_res
+        with tempfile.TemporaryDirectory() as td_12:
+            lib_12 = compile_host(Path(td_12), extra_cflags=('-DSHENG_12GB_MEMORY_MAP=1',))
+            mem_12g = [(0x80000000, 0x80000000), (0x880000000, 0x39D00000), (0x8C0000000, 0x240000000)]
+            high_carve_res = demura_res + [('high_carve@900000000', [(0x900000000, 0x01000000)], 'okay')]
+            fdt_12g = build_fdt(mem_12g, high_carve_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=12)
+            fdt_12g_end = (fdt_addr + len(fdt_12g) + 0xFFF) & ~0xFFF
+            descs_12g = run_case(lib_12, fdt_addr, fdt_12g)
+            assert len(descs_12g) < 128, len(descs_12g)
+            high_12g = sorted([(d.Address, d.Address + d.Length) for d in descs_12g if d.Address >= 0x880000000 and d.MemoryType == CONV])
+            assert high_12g == [(0x880000000, 0x8B9D00000), (0x8C0000000, fdt_addr), (fdt_12g_end, 0x900000000), (0x901000000, 0xB00000000)], high_12g
+            hc_overlap = [d for d in descs_12g if d.Address < 0x901000000 and d.Address + d.Length > 0x900000000]
+            assert all(d.MemoryType == RESERV for d in hc_overlap), hc_overlap
+            fdt_12g_res = [d for d in descs_12g if d.Address == fdt_addr and d.Address + d.Length == fdt_12g_end and d.MemoryType == RESERV]
+            assert len(fdt_12g_res) == 1, fdt_12g_res
 
-        # Case 8: 16 GiB dynamic layout (both high-bank FDT split and realistic low-bank ABL FDT)
-        mem_16g = [(0x80000000, 0x80000000), (0x880000000, 0x39D00000), (0x8C0000000, 0x340000000)]
-        fdt_16g = build_fdt(mem_16g, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=16)
-        fdt_16g_end = (fdt_addr + len(fdt_16g) + 0xFFF) & ~0xFFF
-        descs_16g = run_case(lib, fdt_addr, fdt_16g)
-        assert len(descs_16g) < 128, len(descs_16g)
-        high_16g = sorted([(d.Address, d.Address + d.Length) for d in descs_16g if d.Address >= 0x880000000 and d.MemoryType == CONV])
-        assert high_16g == [(0x880000000, 0x8B9D00000), (0x8C0000000, fdt_addr), (fdt_16g_end, 0xC00000000)], high_16g
-        fdt_16g_res = [d for d in descs_16g if d.Address == fdt_addr and d.Address + d.Length == fdt_16g_end and d.MemoryType == RESERV]
-        assert len(fdt_16g_res) == 1, fdt_16g_res
+        # Case 8: 16 GiB dynamic layout clamps bank 1 low at 0x8B8700000 and exposes 13 GiB bank 1 high
+        with tempfile.TemporaryDirectory() as td_16:
+            lib_16 = compile_host(Path(td_16), extra_cflags=('-DSHENG_16GB_MEMORY_MAP=1',))
+            mem_16g = [(0x80000000, 0x80000000), (0x880000000, 0x38700000), (0x8C0000000, 0x340000000)]
+            fdt_16g = build_fdt(mem_16g, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=16)
+            fdt_16g_end = (fdt_addr + len(fdt_16g) + 0xFFF) & ~0xFFF
+            descs_16g = run_case(lib_16, fdt_addr, fdt_16g)
+            assert len(descs_16g) < 128, len(descs_16g)
+            high_16g = sorted([(d.Address, d.Address + d.Length) for d in descs_16g if d.Address >= 0x880000000 and d.MemoryType == CONV])
+            assert high_16g == [(0x880000000, 0x8B8700000), (0x8C0000000, fdt_addr), (fdt_16g_end, 0xC00000000)], high_16g
+            fdt_16g_res = [d for d in descs_16g if d.Address == fdt_addr and d.Address + d.Length == fdt_16g_end and d.MemoryType == RESERV]
+            assert len(fdt_16g_res) == 1, fdt_16g_res
 
-        print(f'PASS: ShengPrepareMemoryMap R1 ("Kernel" 0xA8000000+256 MiB): count={len(descs1)}/128, '
-              f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved')
+        print(f'PASS: ShengPrepareMemoryMap 8/12/16 GiB targets: count={len(descs1)}/128, '
+              f'reclaimed={reclaimed_mib:.2f} MiB Conv, HyperOS3/SKU cuts + Inputs[0..1] + ABL reserved + UEFI FD + GOP strictly preserved')
 
 
 if __name__ == '__main__':
