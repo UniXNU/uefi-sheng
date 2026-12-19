@@ -300,6 +300,7 @@ int run_fallback(EFI_MEMORY_REGION_DESCRIPTOR *out_desc, uint8_t *out_count) {
     lib = work / 'mm.dylib'
     subprocess.run([
         'clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+        '-DSHENG_RD_MAILBOX_ADDR=0',
         *extra_cflags, '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
     ], check=True)
     return ctypes.CDLL(str(lib))

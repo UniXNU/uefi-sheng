@@ -17,6 +17,7 @@ _StackSize:
 #endif
 
 _Start:
+  mov   x11, x1          /* Save _Payload (source FD base) */
   mov   x4, x1
   ldr   x5, =FD_BASE
   cmp   x4, x5
@@ -31,6 +32,38 @@ _CopyLoop:
   ldr   x5, =FD_BASE
 
 _Entry:
+  /* Record optional embedded UNXNFAT1 payload right after SILICIUM_UEFI.fd
+     into the 24-byte mailbox at 0xA70FF000 (inside FD Reserved). */
+  ldr   x12, =0xA70FF000
+  mov   x13, xzr
+  str   x13, [x12]
+  str   x13, [x12, #8]
+  str   x13, [x12, #16]
+  ldr   x14, =FD_SIZE
+  add   x14, x11, x14
+  ldr   x15, [x14]
+  ldr   x16, =0x315441464E584E55  /* "UNXNFAT1" */
+  cmp   x15, x16
+  b.ne  _NoEmbeddedRd
+  ldr   w17, [x14, #20]           /* chunk count */
+  cbz   w17, _NoEmbeddedRd
+  cmp   w17, #1024
+  b.hi  _NoEmbeddedRd
+  sub   w17, w17, #1
+  add   x15, x14, #24
+  add   x15, x15, x17, lsl #3
+  ldr   w16, [x15]                /* last chunk offset */
+  ldr   w17, [x15, #4]            /* last chunk length */
+  add   x16, x16, x17
+  add   x16, x16, #4095
+  bic   x16, x16, #4095
+  ldr   x15, =0x314B44524E584E55  /* "UNXNRDK1" */
+  str   x15, [x12]
+  str   x14, [x12, #8]
+  str   x16, [x12, #16]
+_NoEmbeddedRd:
+  dc    cvac, x12
+  dsb   sy
   /* Publish the copied instructions before executing them. */
   dsb   sy
   mrs   x9, ctr_el0
