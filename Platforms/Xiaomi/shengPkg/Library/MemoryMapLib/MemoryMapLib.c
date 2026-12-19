@@ -226,21 +226,38 @@ ShengFreeDescriptor (VOID)
   return Result;
 }
 
+#ifndef SHENG_RD_MAILBOX_ADDR
+#define SHENG_RD_MAILBOX_ADDR 0xA70FF000ULL
+#endif
+
 STATIC BOOLEAN
 ShengInitrd (CONST VOID *Fdt, SHENG_RAM_RANGE *Range)
 {
+#if SHENG_RD_MAILBOX_ADDR != 0
+  CONST UINT64 *Mailbox = (CONST UINT64 *)(UINTN)SHENG_RD_MAILBOX_ADDR;
+  if (Mailbox[0] == 0x314B44524E584E55ULL && Mailbox[1] != 0 && Mailbox[2] >= 24 &&
+      Mailbox[2] <= (256ULL * 1024 * 1024) && Mailbox[1] <= MAX_UINT64 - Mailbox[2] &&
+      *(CONST UINT64 *)(UINTN)Mailbox[1] == 0x315441464E584E55ULL) {
+    Range->Base = Mailbox[1];
+    Range->End = Mailbox[1] + Mailbox[2];
+    return Range->Base < Range->End && Range->End <= MAX_UINT64 - SHENG_PAGE_MASK;
+  }
+#endif
   INT32 Chosen = FdtPathOffset (Fdt, "/chosen");
-  INT32 StartLength, EndLength;
-  if (Chosen < 0) { return FALSE; }
-  CONST VOID *Start = FdtGetProp (Fdt, Chosen, "linux,initrd-start", &StartLength);
-  CONST VOID *End = FdtGetProp (Fdt, Chosen, "linux,initrd-end", &EndLength);
-  if (Start == NULL || End == NULL || (StartLength != 4 && StartLength != 8) ||
-      (EndLength != 4 && EndLength != 8)) { return FALSE; }
-  Range->Base = StartLength == 4 ? Fdt32ToCpu (ReadUnaligned32 (Start)) :
-    Fdt64ToCpu (ReadUnaligned64 (Start));
-  Range->End = EndLength == 4 ? Fdt32ToCpu (ReadUnaligned32 (End)) :
-    Fdt64ToCpu (ReadUnaligned64 (End));
-  return Range->Base < Range->End && Range->End <= MAX_UINT64 - SHENG_PAGE_MASK;
+  if (Chosen >= 0) {
+    INT32 StartLength, EndLength;
+    CONST VOID *Start = FdtGetProp (Fdt, Chosen, "linux,initrd-start", &StartLength);
+    CONST VOID *End = FdtGetProp (Fdt, Chosen, "linux,initrd-end", &EndLength);
+    if (Start != NULL && End != NULL && (StartLength == 4 || StartLength == 8) &&
+        (EndLength == 4 || EndLength == 8)) {
+      Range->Base = StartLength == 4 ? Fdt32ToCpu (ReadUnaligned32 (Start)) :
+        Fdt64ToCpu (ReadUnaligned64 (Start));
+      Range->End = EndLength == 4 ? Fdt32ToCpu (ReadUnaligned32 (End)) :
+        Fdt64ToCpu (ReadUnaligned64 (End));
+      return Range->Base < Range->End && Range->End <= MAX_UINT64 - SHENG_PAGE_MASK;
+    }
+  }
+  return FALSE;
 }
 
 
