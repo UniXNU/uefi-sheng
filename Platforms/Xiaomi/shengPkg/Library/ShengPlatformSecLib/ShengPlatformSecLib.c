@@ -10,20 +10,9 @@ extern UINT64 gSecEntryArg0;
 VOID
 PlatformInitialize (VOID)
 {
-  struct br_arbiter Arbiter = {
-    (volatile uint32_t *)(UINTN)0xc400000,
-    (volatile uint32_t *)(UINTN)0xc42d000, 0
-  };
-  struct br_found Found;
   uint8_t Before = 0xff, After = 0xff;
-  INTN Mark = br_find (&Arbiter, &Found);
-  if (Mark == 0 && Found.owner == Arbiter.ee) {
-    Mark = br_set_bootloader ((volatile uint32_t *)(UINTN)0xc440000,
-                             (volatile uint32_t *)(UINTN)0xc500000,
-                             &Arbiter, Found.apid, &Before, &After);
-  } else if (Mark == 0) {
-    Mark = -1;
-  }
+  // Do not persist PMIC SDAM 0x48 = 2 (bootloader) across normal power-off/on.
+  INTN Mark = 0;
   INT64 Status = ShengWatchdogCall (BR_WDT_STATUS, 0, 0);
   INT64 Set = -1, Enable = -1;
   if (Mark == 0 && Status == 0) {
